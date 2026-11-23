@@ -1,3 +1,44 @@
+let remoteWs = null;
+
+function connectRemoteWs() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/api/remote/ws`);
+    remoteWs = ws;
+
+    ws.onmessage = (event) => {
+        try {
+            const msg = JSON.parse(event.data);
+            if (msg.type === 'audio_outputs') {
+                renderAudioOutputs(msg);
+            }
+        } catch (e) {
+            console.error('WS parse error:', e);
+        }
+    };
+
+    ws.onclose = () => {
+        if (remoteWs === ws) remoteWs = null;
+        setTimeout(connectRemoteWs, 2000);
+    };
+
+    ws.onerror = () => ws.close();
+}
+
+function sendMouseWs(payload) {
+    if (remoteWs && remoteWs.readyState === WebSocket.OPEN) {
+        remoteWs.send(JSON.stringify(payload));
+        return;
+    }
+    const body = payload.type === 'mouse_click'
+        ? { click: 'left' }
+        : { dx: payload.dx || 0, dy: payload.dy || 0 };
+    fetch('/api/remote/mouse', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body)
+    }).catch(e => console.error(e));
+}
+
 function vibrate() { if (navigator.vibrate) navigator.vibrate(20); }
 
 // Mode Switching
@@ -48,8 +89,10 @@ function stopHold() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+    connectRemoteWs();
     
     let oldText = "";
+    let lastEmptyBs = 0;
     const liveInput = document.getElementById('live-text');
     if (liveInput) {
         liveInput.addEventListener('input', () => {
@@ -67,9 +110,20 @@ document.addEventListener("DOMContentLoaded", () => {
             }
             oldText = newText;
         });
+
+        liveInput.addEventListener('beforeinput', (e) => {
+            if (e.inputType === 'deleteContentBackward' && liveInput.value === '' && Date.now() - lastEmptyBs > 50) {
+                lastEmptyBs = Date.now();
+                sendInput('BackSpace');
+            }
+        });
         
         liveInput.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
+            if (e.key === 'Backspace' && liveInput.value === '') {
+                e.preventDefault();
+                lastEmptyBs = Date.now();
+                sendInput('BackSpace');
+            } else if (e.key === 'Enter') {
                 e.preventDefault(); 
                 sendInput('Return');
                 liveInput.value = "";
@@ -83,7 +137,7 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
-    const repeatKeys = ['Up', 'Down', 'Left', 'Right'];
+    const repeatKeys = ['Up', 'Down', 'Left', 'Right', 'BackSpace'];
     document.querySelectorAll('[data-key]').forEach(btn => {
         const key = btn.getAttribute('data-key');
         const isRepeat = repeatKeys.includes(key);
@@ -139,26 +193,24 @@ document.addEventListener("DOMContentLoaded", () => {
 
         tp.addEventListener('click', () => {
             vibrate();
-            fetch('/api/remote/mouse', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ click: "left" }) });
+            sendMouseWs({ type: 'mouse_click' });
         });
         
         function sendAccumulatedMouse() {
-            if (pendingDx === 0 && Math.abs(pendingDy) < 1) return;
+            if (Math.abs(pendingDx) < 1 && Math.abs(pendingDy) < 1) return;
             isSendingMouse = true;
             
-            const toSendX = pendingDx; const toSendY = pendingDy;
-            pendingDx = 0; pendingDy = 0;
+            const toSendX = Math.trunc(pendingDx);
+            const toSendY = Math.trunc(pendingDy);
+            pendingDx -= toSendX;
+            pendingDy -= toSendY;
             
-            fetch('/api/remote/mouse', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ dx: toSendX, dy: toSendY })
-            }).catch(e=>console.error(e));
+            sendMouseWs({ type: 'mouse_move', dx: toSendX, dy: toSendY });
             
             setTimeout(() => {
                 isSendingMouse = false;
-                if (pendingDx !== 0 || pendingDy !== 0) sendAccumulatedMouse();
-            }, 30);
+                if (Math.abs(pendingDx) >= 1 || Math.abs(pendingDy) >= 1) sendAccumulatedMouse();
+            }, 16);
         }
     }
 
@@ -619,21 +671,26 @@ async function saveSettings(event) {
     }
 }
 
+function renderAudioOutputs(data) {
+    const select = document.getElementById('audio-outputs');
+    if (!select || !data || !Array.isArray(data.outputs)) return;
+    select.innerHTML = '';
+    data.outputs.forEach(device => {
+        const opt = document.createElement('option');
+        opt.value = device.id;
+        opt.textContent = device.name;
+        select.appendChild(opt);
+    });
+    if (data.current) {
+        select.value = data.current;
+    }
+}
+
 async function loadAudioOutputs() {
     try {
         const res = await fetch('/api/remote/audio_outputs');
         const data = await res.json();
-        const select = document.getElementById('audio-outputs');
-        select.innerHTML = '';
-        data.outputs.forEach(device => {
-            const opt = document.createElement('option');
-            opt.value = device.id;
-            opt.textContent = device.name;
-            select.appendChild(opt);
-        });
-        if (data.current) {
-            select.value = data.current;
-        }
+        renderAudioOutputs(data);
     } catch(e) {}
 }
 

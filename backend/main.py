@@ -30,6 +30,10 @@ async def root():
 async def remote_ui():
     return FileResponse(os.path.join(templates_dir, "remote.html"))
 
+@app.get("/sw.js")
+async def service_worker():
+    return FileResponse(os.path.join(static_dir, "sw.js"), media_type="application/javascript")
+
 # Serve static assets
 if os.path.exists(static_dir):
     app.mount("/static", StaticFiles(directory=static_dir), name="static")

@@ -5,11 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>TV Remote</title>
     <!-- PWA Meta Tags -->
+    <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="TV Remote">
     <meta name="theme-color" content="#0f172a">
     <link rel="manifest" href="/static/manifest.json">
-    <link rel="apple-touch-icon" href="/static/icon.svg">
+    <link rel="apple-touch-icon" href="/static/icon-192.png">
     
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
@@ -67,7 +69,12 @@
 
         <!-- Mouse Area -->
         <div id="area-mouse" class="flex flex-col items-center justify-center my-2 flex-1 section-hidden px-5 w-full">
-            <input type="text" id="live-text" class="w-full mb-3 p-3 rounded-xl bg-slate-800 text-white text-sm outline-none border border-slate-700 focus:border-blue-500 shadow-inner" placeholder="Type here on TV (Live)...">
+            <div class="flex gap-2 w-full mb-3">
+                <input type="text" id="live-text" class="flex-1 p-3 rounded-xl bg-slate-800 text-white text-sm outline-none border border-slate-700 focus:border-blue-500 shadow-inner" placeholder="Type here on TV (Live)...">
+                <button data-key="BackSpace" class="btn-action !px-4 rounded-xl text-slate-300" title="Backspace" aria-label="Backspace">
+                    <i class="fa-solid fa-delete-left"></i>
+                </button>
+            </div>
             <div id="trackpad" class="mousepad w-full">
                 <i class="fa-regular fa-hand-pointer text-3xl mb-2 text-slate-500"></i>
                 <span class="text-xs text-slate-400 font-medium tracking-wide">Swipe to move, tap to click</span>
@@ -246,12 +253,12 @@
         </div>
     </div>
     
-    <script src="/static/js/remote.js?v=8"></script>
+    <script src="/static/js/remote.js?v=9"></script>
     <script>
         // PWA Service Worker Registration
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {
-                navigator.serviceWorker.register('/static/sw.js').catch(err => {
+                navigator.serviceWorker.register('/sw.js').catch(err => {
                     console.log('SW Registration failed:', err);
                 });
             });

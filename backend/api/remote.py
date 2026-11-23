@@ -1,13 +1,17 @@
 import os
+import asyncio
 import subprocess
 import logging
-import time
-from fastapi import APIRouter
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 from .core import kill_app, active_processes
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+ws_clients: set[WebSocket] = set()
+_pactl_watcher_task: asyncio.Task | None = None
+_last_combined_slaves: list[str] | None = None
 
 class KeyModel(BaseModel):
     key: str
@@ -44,15 +48,17 @@ def run_xdotool(args):
         logger.error(f"xdotool execution failed: {e}")
         raise e
 
-def run_pactl(args):
-    """Helper to run pactl with proper PulseAudio systemd env variables"""
+def _pactl_env():
+    """Build environment variables for PulseAudio/PipeWire pactl."""
     env = os.environ.copy()
-    
     # Strip any accidental quotes from naive bash exports
     env["XDG_RUNTIME_DIR"] = env.get("XDG_RUNTIME_DIR", "/run/user/1000").strip("'\"")
     env["PULSE_SERVER"] = env.get("PULSE_SERVER", f"unix:{env['XDG_RUNTIME_DIR']}/pulse/native").strip("'\"")
-    
-    return subprocess.run(["pactl"] + args, env=env, capture_output=True, text=True)
+    return env
+
+def run_pactl(args):
+    """Helper to run pactl with proper PulseAudio systemd env variables"""
+    return subprocess.run(["pactl"] + args, env=_pactl_env(), capture_output=True, text=True)
 
 def get_default_sink():
     try:
@@ -130,28 +136,39 @@ def set_card_profile_a2dp(mac: str):
     """Enforce A2DP (stereo sink) profile for Bluetooth device to avoid single-SCO channel hardware drops"""
     card_name = f"bluez_card.{mac.replace(':', '_')}"
     for prof in ["a2dp_sink", "a2dp-sink", "a2dp_sink_sbc", "a2dp_sink_aac"]:
-        res = run_pactl(["set-card-profile", card_name, prof])
-        if res.returncode == 0:
+        if run_pactl(["set-card-profile", card_name, prof]).returncode == 0:
             logger.info(f"Successfully set {card_name} profile to {prof}")
             break
 
-def sync_combine_sink_if_active():
-    """If combined_audio is currently default or active, re-sync with all currently connected Bluetooth sinks"""
-    default_sink = get_default_sink()
-    if default_sink == "combined_audio":
-        bt_sinks = get_bluetooth_sinks()
-        unload_combine_sink()
-        if bt_sinks:
-            slaves_arg = f"slaves={','.join(bt_sinks)}"
-            logger.info(f"Re-syncing combined_audio with slaves: {slaves_arg}")
-            run_pactl([
-                "load-module", "module-combine-sink",
-                "sink_name=combined_audio",
-                slaves_arg,
-                "sink_properties=device.description=Combined_Bluetooth_Headphones"
-            ])
-            run_pactl(["set-default-sink", "combined_audio"])
-            move_all_sink_inputs_to("combined_audio")
+def _load_combine_sink(bt_sinks: list[str]):
+    slaves_arg = f"slaves={','.join(bt_sinks)}"
+    logger.info(f"Loading module-combine-sink with {slaves_arg}")
+    res = run_pactl([
+        "load-module", "module-combine-sink",
+        "sink_name=combined_audio",
+        slaves_arg,
+        "sink_properties=device.description=Combined_Bluetooth_Headphones"
+    ])
+    if res.returncode == 0:
+        run_pactl(["set-default-sink", "combined_audio"])
+        move_all_sink_inputs_to("combined_audio")
+    return res
+
+def sync_combine_sink_if_active() -> bool:
+    """If combined_audio is active, re-sync slaves when Bluetooth sinks change."""
+    global _last_combined_slaves
+    if get_default_sink() != "combined_audio":
+        return False
+    bt_sinks = sorted(get_bluetooth_sinks())
+    if bt_sinks == _last_combined_slaves:
+        return False
+    unload_combine_sink()
+    if bt_sinks:
+        _load_combine_sink(bt_sinks)
+        _last_combined_slaves = bt_sinks
+    else:
+        _last_combined_slaves = None
+    return True
 
 @router.post("/kill_active")
 async def kill_active():
@@ -218,8 +235,7 @@ async def control_volume(vol_data: VolumeModel):
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
-@router.get("/audio_outputs")
-async def get_audio_outputs():
+def build_audio_outputs_payload():
     try:
         result = run_pactl(["list", "sinks"])
         sinks = []
@@ -247,41 +263,122 @@ async def get_audio_outputs():
         logger.error(f"Error listing audio sinks: {e}")
         return {"status": "success", "outputs": [{"id": "dummy1", "name": "TV AudioOut (HDMI)"}], "current": ""}
 
+async def broadcast_audio_outputs():
+    if not ws_clients:
+        return
+    payload = {"type": "audio_outputs", **await asyncio.to_thread(build_audio_outputs_payload)}
+    for ws in list(ws_clients):
+        try:
+            await ws.send_json(payload)
+        except Exception:
+            ws_clients.discard(ws)
+
+async def _delayed_audio_broadcast(delay: float = 1.5, bt_mac: str | None = None):
+    await asyncio.sleep(delay)
+    if bt_mac:
+        await asyncio.to_thread(set_card_profile_a2dp, bt_mac)
+    await asyncio.to_thread(sync_combine_sink_if_active)
+    await broadcast_audio_outputs()
+
+async def _watch_pactl_events():
+    global _pactl_watcher_task
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "pactl", "subscribe",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=_pactl_env()
+        )
+        while proc.stdout:
+            line_bytes = await proc.stdout.readline()
+            if not line_bytes:
+                break
+            line = line_bytes.decode(errors="ignore")
+            if any(tok in line for tok in (" on sink ", " on card ", "change' on server")):
+                while True:
+                    try:
+                        extra = await asyncio.wait_for(proc.stdout.readline(), timeout=0.4)
+                        if not extra:
+                            break
+                    except asyncio.TimeoutError:
+                        break
+                await asyncio.to_thread(sync_combine_sink_if_active)
+                await broadcast_audio_outputs()
+    except (FileNotFoundError, OSError, asyncio.CancelledError):
+        pass
+    except Exception as e:
+        logger.debug(f"pactl watcher stopped: {e}")
+    finally:
+        if proc and proc.returncode is None:
+            proc.terminate()
+        _pactl_watcher_task = None
+
+def _ensure_pactl_watcher():
+    global _pactl_watcher_task
+    if _pactl_watcher_task is None or _pactl_watcher_task.done():
+        _pactl_watcher_task = asyncio.create_task(_watch_pactl_events())
+
+@router.websocket("/ws")
+async def remote_ws(websocket: WebSocket):
+    await websocket.accept()
+    ws_clients.add(websocket)
+    _ensure_pactl_watcher()
+    try:
+        initial = await asyncio.to_thread(build_audio_outputs_payload)
+        await websocket.send_json({"type": "audio_outputs", **initial})
+        while True:
+            data = await websocket.receive_json()
+            msg_type = data.get("type")
+            if msg_type == "mouse_move":
+                dx = int(data.get("dx", 0))
+                dy = int(data.get("dy", 0))
+                if dx != 0 or dy != 0:
+                    await asyncio.to_thread(run_xdotool, ["mousemove_relative", "--", str(dx), str(dy)])
+            elif msg_type == "mouse_click":
+                await asyncio.to_thread(run_xdotool, ["click", "1"])
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.debug(f"WebSocket closed: {e}")
+    finally:
+        ws_clients.discard(websocket)
+
+@router.get("/audio_outputs")
+async def get_audio_outputs():
+    return build_audio_outputs_payload()
+
 @router.post("/audio_outputs")
 async def set_audio_output(sink_data: AudioSinkModel):
+    global _last_combined_slaves
     try:
         unload_combine_sink()
         
         if sink_data.sink_name == "special_combine_audio":
-            bt_sinks = get_bluetooth_sinks()
+            bt_sinks = sorted(get_bluetooth_sinks())
             if not bt_sinks:
+                _last_combined_slaves = None
                 return {
                     "status": "error",
                     "message": "Bluetooth-наушники не найдены. Подключите Bluetooth-устройства перед включением этого режима."
                 }
             
-            slaves_arg = f"slaves={','.join(bt_sinks)}"
-            logger.info(f"Loading module-combine-sink with {slaves_arg}")
-            res = run_pactl([
-                "load-module", "module-combine-sink",
-                "sink_name=combined_audio",
-                slaves_arg,
-                "sink_properties=device.description=Combined_Bluetooth_Headphones"
-            ])
+            res = _load_combine_sink(bt_sinks)
             if res.returncode != 0:
+                _last_combined_slaves = None
                 logger.error(f"Failed to load module-combine-sink: {res.stderr}")
                 return {
                     "status": "error",
                     "message": f"Не удалось объединить выходы: {res.stderr.strip()}"
                 }
                 
-            run_pactl(["set-default-sink", "combined_audio"])
-            move_all_sink_inputs_to("combined_audio")
+            _last_combined_slaves = bt_sinks
             return {
                 "status": "success",
                 "message": f"Звук выводится только на Bluetooth ({len(bt_sinks)} устр.)"
             }
         else:
+            _last_combined_slaves = None
             run_pactl(["set-default-sink", sink_data.sink_name])
             move_all_sink_inputs_to(sink_data.sink_name)
             return {"status": "success", "message": "Audio output changed"}
@@ -311,10 +408,10 @@ async def list_bluetooth():
 @router.post("/bluetooth/connect")
 async def bt_connect(data: BluetoothMacModel):
     try:
+        # Trust device first to ensure BlueZ doesn't reject connection
+        subprocess.run(["bluetoothctl", "trust", data.mac], capture_output=True, timeout=5)
         res = subprocess.run(["bluetoothctl", "connect", data.mac], capture_output=True, text=True, timeout=15)
-        time.sleep(1.0)
-        set_card_profile_a2dp(data.mac)
-        sync_combine_sink_if_active()
+        asyncio.create_task(_delayed_audio_broadcast(1.5, bt_mac=data.mac))
         return {"status": "success", "message": res.stdout.strip()}
     except Exception as e:
         logger.error(f"Error connecting Bluetooth {data.mac}: {e}")
@@ -323,9 +420,8 @@ async def bt_connect(data: BluetoothMacModel):
 @router.post("/bluetooth/disconnect")
 async def bt_disconnect(data: BluetoothMacModel):
     try:
-        res = subprocess.run(["bluetoothctl", "disconnect", data.mac], capture_output=True, text=True, timeout=10)
-        time.sleep(0.5)
-        sync_combine_sink_if_active()
+        subprocess.run(["bluetoothctl", "disconnect", data.mac], capture_output=True, text=True, timeout=10)
+        asyncio.create_task(_delayed_audio_broadcast(1.5))
         return {"status": "success"}
     except Exception as e:
         logger.error(f"Error disconnecting Bluetooth {data.mac}: {e}")
