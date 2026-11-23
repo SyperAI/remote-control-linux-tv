@@ -140,6 +140,14 @@ def set_card_profile_a2dp(mac: str):
             logger.info(f"Successfully set {card_name} profile to {prof}")
             break
 
+def _has_sink(sink_name: str) -> bool:
+    res = run_pactl(["list", "sinks", "short"])
+    return res.returncode == 0 and any(len(p := line.split()) >= 2 and p[1] == sink_name for line in res.stdout.splitlines())
+
+def _has_pulse_combine_module() -> bool:
+    res = run_pactl(["list", "modules", "short"])
+    return res.returncode == 0 and any(len(p := line.split()) >= 2 and p[1] == "module-combine-sink" for line in res.stdout.splitlines())
+
 def _load_combine_sink(bt_sinks: list[str]):
     slaves_arg = f"slaves={','.join(bt_sinks)}"
     logger.info(f"Loading module-combine-sink with {slaves_arg}")
@@ -158,6 +166,8 @@ def sync_combine_sink_if_active() -> bool:
     """If combined_audio is active, re-sync slaves when Bluetooth sinks change."""
     global _last_combined_slaves
     if get_default_sink() != "combined_audio":
+        return False
+    if not _has_pulse_combine_module():
         return False
     bt_sinks = sorted(get_bluetooth_sinks())
     if bt_sinks == _last_combined_slaves:
@@ -355,6 +365,15 @@ async def set_audio_output(sink_data: AudioSinkModel):
         unload_combine_sink()
         
         if sink_data.sink_name == "special_combine_audio":
+            if _has_sink("combined_audio"):
+                _last_combined_slaves = None
+                run_pactl(["set-default-sink", "combined_audio"])
+                move_all_sink_inputs_to("combined_audio")
+                return {
+                    "status": "success",
+                    "message": "Звук выводится через нативный PipeWire combine-stream"
+                }
+
             bt_sinks = sorted(get_bluetooth_sinks())
             if not bt_sinks:
                 _last_combined_slaves = None
