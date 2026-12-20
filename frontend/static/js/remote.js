@@ -29,9 +29,10 @@ function sendMouseWs(payload) {
         remoteWs.send(JSON.stringify(payload));
         return;
     }
-    const body = payload.type === 'mouse_click'
-        ? { click: 'left' }
-        : { dx: payload.dx || 0, dy: payload.dy || 0 };
+    // Without a socket the server can't release a held button if we vanish,
+    // so a press degrades to a plain click and dragging is unavailable.
+    if (payload.type === 'mouse_up') return;
+    const body = payload.type === 'mouse_down' ? { ...payload, type: 'mouse_click' } : payload;
     fetch('/api/remote/mouse', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -170,49 +171,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     const tp = document.getElementById('trackpad');
-    if (tp) {
-        let lastX = 0, lastY = 0;
-        let pendingDx = 0, pendingDy = 0;
-        let isSendingMouse = false;
-        
-        tp.addEventListener('touchstart', e => {
-            lastX = e.touches[0].clientX;
-            lastY = e.touches[0].clientY;
-        }, {passive: true});
-        
-        tp.addEventListener('touchmove', e => {
-            if(e.cancelable) e.preventDefault();
-            const touch = e.touches[0];
-            pendingDx += (touch.clientX - lastX) * 1.5; 
-            pendingDy += (touch.clientY - lastY) * 1.5;
-            lastX = touch.clientX;
-            lastY = touch.clientY;
-            
-            if(!isSendingMouse) sendAccumulatedMouse();
-        }, {passive: false});
-
-        tp.addEventListener('click', () => {
-            vibrate();
-            sendMouseWs({ type: 'mouse_click' });
-        });
-        
-        function sendAccumulatedMouse() {
-            if (Math.abs(pendingDx) < 1 && Math.abs(pendingDy) < 1) return;
-            isSendingMouse = true;
-            
-            const toSendX = Math.trunc(pendingDx);
-            const toSendY = Math.trunc(pendingDy);
-            pendingDx -= toSendX;
-            pendingDy -= toSendY;
-            
-            sendMouseWs({ type: 'mouse_move', dx: toSendX, dy: toSendY });
-            
-            setTimeout(() => {
-                isSendingMouse = false;
-                if (Math.abs(pendingDx) >= 1 || Math.abs(pendingDy) >= 1) sendAccumulatedMouse();
-            }, 16);
-        }
-    }
+    if (tp) initTrackpad(tp, sendMouseWs, vibrate);
 
     loadAudioOutputs();
 });

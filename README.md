@@ -8,6 +8,11 @@ A lightweight, modern web-based dashboard designed to turn any Linux desktop/HTP
 
 - **Progressive Web App (PWA) Remote**: Install the remote directly to your smartphone's home screen (`/remote` with `manifest.json` and `/sw.js`) for a native app experience.
 - **D-Pad & Trackpad Modes**: Navigate via D-Pad, or switch to Trackpad mode for low-latency virtual mouse control over WebSocket (`/api/remote/ws`) and live text typing (including Backspace on empty input), plus fullscreen toggle and Home/Close App controls.
+- **Laptop-Style Trackpad Gestures**:
+  - 1 finger: move with acceleration, tap to left-click, tap then swipe to drag.
+  - 2 fingers: scroll vertically or horizontally with inertia, pinch to zoom (Ctrl + wheel), tap to right-click.
+  - 3 fingers: swipe right/left for page back/forward, up for overview (Super key), down for home, tap to middle-click.
+  - 4 fingers: swipe left/right for next/previous workspace, up for overview, down for home.
 - **User Profiles & Parental Controls**: Create multiple user profiles, each with its own custom wallpaper (URL or uploaded image), app shortcuts, visibility toggles, and optional password protection.
 - **Moonlight Game Streaming**: Launch Moonlight (via Flatpak) to stream games from your main PC directly to the TV.
 - **YouTube TV, Custom Web Apps & Custom Apps**:

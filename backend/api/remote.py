@@ -26,9 +26,13 @@ class VolumeModel(BaseModel):
     action: str
 
 class MouseModel(BaseModel):
+    type: str = ""
     dx: float = 0
     dy: float = 0
     click: str = ""
+    button: str = "left"
+    steps: float = 0
+    name: str = ""
 
 class BluetoothMacModel(BaseModel):
     mac: str
@@ -47,6 +51,58 @@ def run_xdotool(args):
     except Exception as e:
         logger.error(f"xdotool execution failed: {e}")
         raise e
+
+MOUSE_BUTTONS = {"left": "1", "middle": "2", "right": "3"}
+WHEEL_UP, WHEEL_DOWN, WHEEL_LEFT, WHEEL_RIGHT = "4", "5", "6", "7"
+MAX_WHEEL_STEPS = 20
+
+GESTURES = {
+    "back": ["key", "alt+Left"],
+    "forward": ["key", "alt+Right"],
+    "overview": ["key", "super"],
+    "workspace_next": ["set_desktop", "--relative", "--", "1"],
+    "workspace_prev": ["set_desktop", "--relative", "--", "-1"],
+}
+
+def _wheel_args(steps: int, negative_button: str, positive_button: str) -> list[str]:
+    """Wheel notches as chained press/release pairs (`xdotool click` sleeps 12ms per click)."""
+    button = positive_button if steps > 0 else negative_button
+    return ["mousedown", button, "mouseup", button] * min(abs(steps), MAX_WHEEL_STEPS)
+
+def pointer_args(event: dict) -> list[str]:
+    """Translate a trackpad event into xdotool arguments. Empty list means nothing to do."""
+    event_type = event.get("type")
+    if event_type == "mouse_move":
+        dx, dy = int(event.get("dx", 0)), int(event.get("dy", 0))
+        return ["mousemove_relative", "--", str(dx), str(dy)] if dx or dy else []
+    if event_type in ("mouse_click", "mouse_down", "mouse_up"):
+        command = {"mouse_click": "click", "mouse_down": "mousedown", "mouse_up": "mouseup"}[event_type]
+        return [command, MOUSE_BUTTONS.get(event.get("button", "left"), "1")]
+    if event_type == "scroll":
+        return (
+            _wheel_args(int(event.get("dy", 0)), WHEEL_UP, WHEEL_DOWN)
+            + _wheel_args(int(event.get("dx", 0)), WHEEL_LEFT, WHEEL_RIGHT)
+        )
+    if event_type == "zoom":
+        wheel = _wheel_args(int(event.get("steps", 0)), WHEEL_DOWN, WHEEL_UP)
+        return ["keydown", "ctrl", *wheel, "keyup", "ctrl"] if wheel else []
+    if event_type == "gesture":
+        return GESTURES.get(event.get("name"), [])
+    return []
+
+def minimize_active_window():
+    env = os.environ.copy()
+    env["DISPLAY"] = env.get("DISPLAY", ":0").strip("'\"")
+    cmd = "xdotool windowminimize $(xdotool getactivewindow) || xdotool key alt+Tab"
+    subprocess.run(cmd, env=env, shell=True)
+
+def handle_pointer_event(event: dict):
+    if event.get("type") == "gesture" and event.get("name") == "home":
+        minimize_active_window()
+        return
+    args = pointer_args(event)
+    if args:
+        run_xdotool(args)
 
 def _pactl_env():
     """Build environment variables for PulseAudio/PipeWire pactl."""
@@ -193,10 +249,7 @@ async def kill_active():
 @router.post("/home")
 async def go_home():
     try:
-        env = os.environ.copy()
-        env["DISPLAY"] = env.get("DISPLAY", ":0").strip("'\"")
-        cmd = "xdotool windowminimize $(xdotool getactivewindow) || xdotool key alt+Tab"
-        subprocess.run(cmd, env=env, shell=True)
+        minimize_active_window()
         return {"status": "success", "message": "Going home"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -220,11 +273,10 @@ async def remote_type(data: TextModel):
 @router.post("/mouse")
 async def remote_mouse(mouse_data: MouseModel):
     try:
-        if mouse_data.click:
-            run_xdotool(["click", "1"])
-        else:
-            if mouse_data.dx != 0 or mouse_data.dy != 0:
-                run_xdotool(["mousemove_relative", "--", str(int(mouse_data.dx)), str(int(mouse_data.dy))])
+        event = mouse_data.model_dump()
+        if not event["type"]:
+            event["type"] = "mouse_click" if mouse_data.click else "mouse_move"
+        handle_pointer_event(event)
         return {"status": "success"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -334,25 +386,26 @@ async def remote_ws(websocket: WebSocket):
     await websocket.accept()
     ws_clients.add(websocket)
     _ensure_pactl_watcher()
+    held_buttons: set[str] = set()
     try:
         initial = await asyncio.to_thread(build_audio_outputs_payload)
         await websocket.send_json({"type": "audio_outputs", **initial})
         while True:
             data = await websocket.receive_json()
-            msg_type = data.get("type")
-            if msg_type == "mouse_move":
-                dx = int(data.get("dx", 0))
-                dy = int(data.get("dy", 0))
-                if dx != 0 or dy != 0:
-                    await asyncio.to_thread(run_xdotool, ["mousemove_relative", "--", str(dx), str(dy)])
-            elif msg_type == "mouse_click":
-                await asyncio.to_thread(run_xdotool, ["click", "1"])
+            if data.get("type") == "mouse_down":
+                held_buttons.add(data.get("button", "left"))
+            elif data.get("type") == "mouse_up":
+                held_buttons.discard(data.get("button", "left"))
+            await asyncio.to_thread(handle_pointer_event, data)
     except WebSocketDisconnect:
         pass
     except Exception as e:
         logger.debug(f"WebSocket closed: {e}")
     finally:
         ws_clients.discard(websocket)
+        # The phone may disconnect mid-drag: never leave a button stuck down
+        for button in held_buttons:
+            handle_pointer_event({"type": "mouse_up", "button": button})
 
 @router.get("/audio_outputs")
 async def get_audio_outputs():
